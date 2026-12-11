@@ -4,6 +4,8 @@ langchain>=0.3.0
 langchain-community>=0.3.0
 langchain-groq>=0.2.0
 langchain-huggingface>=0.1.0
+# HuggingFaceEmbeddings needs this; langchain-huggingface no longer installs it
+sentence-transformers>=3.0.0
 langchain-chroma>=0.1.0
 langchain-text-splitters>=1.1.1
 
@@ -17,12 +19,15 @@ ddgs>=9.0.0
 # Document loading + chunking
 pypdf>=4.0.0
 unstructured>=0.15.0
+python-docx>=1.1.0      # .docx ingestion (UnstructuredWordDocumentLoader)
 
 # Code execution
 langchain-experimental>=0.3.0
 pandas>=2.2.0
 numpy>=1.26.0
 matplotlib>=3.8.0
+openpyxl>=3.1.0         # .xlsx uploads are accepted, so they must be readable
+pyarrow>=15.0.0         # .parquet uploads are accepted, so they must be readable
 
 # Configuration
 pydantic-settings>=2.0.0

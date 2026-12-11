@@ -9,8 +9,10 @@ from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from tenacity import retry, stop_after_attempt, wait_fixed
 
-from app.graph.llm import get_llm
+from app.graph.llm import get_llm, invoke_bounded
+from app.graph.model_fallback import log_model_switches
 from app.graph.state import ResearchState
+from app.graph.text_match import has_marker
 from app.tools.dataset_registry import (
     build_dataset_csv,
     choose_dataset_for_query,
@@ -70,6 +72,50 @@ DATASET_CREATION_MARKERS = (
 
 DATASET_CREATION_VERBS = ("create", "generate", "build", "make", "prepare")
 
+# Nouns that make a creation verb a dataset request on their own.
+DATASET_TARGET_WORDS = ("dataset", "csv", "dataframe", "spreadsheet", "data set")
+
+# "table" is a dataset only with a hint that rows of data are wanted:
+# "create a comparison table of LLM frameworks" is a research request.
+TABLE_DATA_HINTS = (
+    "rows",
+    "records",
+    "columns",
+    "entries",
+    "sample",
+    "synthetic",
+    "mock",
+    "dummy",
+    "fake",
+    "random",
+    "numbers",
+)
+TABLE_NON_DATA_HINTS = (
+    "comparison",
+    "compare",
+    "comparing",
+    "versus",
+    "vs",
+    "summary",
+    "report",
+    "pros",
+    "cons",
+    "features",
+    "overview",
+    "timeline",
+)
+
+# How-to questions about datasets are not requests to build one.
+HOW_TO_MARKERS = (
+    "how to",
+    "how do i",
+    "how can i",
+    "how should i",
+    "best way to",
+    "steps to",
+    "what is the best way",
+)
+
 DATASET_REQUEST_MARKERS = (
     "dataset",
     "csv",
@@ -90,12 +136,17 @@ DATASET_REQUEST_MARKERS = (
     "transactions",
 )
 
+# No bare "run" or "trend": "the long-run price trend of Bitcoin" is a
+# research question, and routing it here analysed a local synthetic file.
 CODE_OR_ANALYSIS_MARKERS = (
     "write code",
     "python script",
     "python code",
     "execute",
-    "run",
+    "run code",
+    "run the code",
+    "run a script",
+    "run python",
     "analyse",
     "analyze",
     "plot",
@@ -103,13 +154,15 @@ CODE_OR_ANALYSIS_MARKERS = (
     "calculate",
     "compute",
     "statistics",
-    "trend",
     "summary statistics",
 )
 
 POST_CREATION_WORK_MARKERS = (
     "execute",
-    "run",
+    "run code",
+    "run the code",
+    "run analysis",
+    "run an analysis",
     "analyse",
     "analyze",
     "plot",
@@ -122,6 +175,9 @@ POST_CREATION_WORK_MARKERS = (
     "summarise",
     "summarize",
 )
+
+
+_has_marker = has_marker
 
 
 # =============================================================================
@@ -179,6 +235,13 @@ def _strip_code_fences(raw_text: str) -> str:
 # =============================================================================
 
 
+# A fixed "15 to 30 rows" made "monthly rainfall for 6 cities" stop in April.
+DATASET_ROWS_RULE = (
+    "Number of rows: exactly what the request asks for or implies (monthly data for "
+    "6 cities is 72 rows), at most 150; 15 to 30 rows if it says nothing about size"
+)
+
+
 def generate_dataset_raw(llm: Any, user_prompt: str) -> Any | None:
     prompt = f"""
     Generate a dataset based on this request:
@@ -190,9 +253,9 @@ def generate_dataset_raw(llm: Any, user_prompt: str) -> Any | None:
     - No explanation
     - Each object should have the requested columns
     - Use realistic data
-    - 15 to 30 rows
+    - {DATASET_ROWS_RULE}
     """
-    response = llm.invoke(prompt)
+    response = invoke_bounded(llm, prompt)
     return extract_json(str(response.content))
 
 
@@ -237,9 +300,9 @@ RULES:
 - Return ONLY valid JSON array
 - Ensure all rows have equal columns
 - Valid data types
-- 15 to 30 rows
+- {DATASET_ROWS_RULE}
 """
-    response = llm.invoke(prompt)
+    response = invoke_bounded(llm, prompt)
     return str(response.content)
 
 
@@ -280,11 +343,19 @@ def dataset_pipeline(llm: Any, user_prompt: str, max_retries: int = 2) -> dict[s
 
 
 def _is_dataset_creation_request(query_lower: str) -> bool:
-    if any(marker in query_lower for marker in DATASET_CREATION_MARKERS):
+    if _has_marker(query_lower, HOW_TO_MARKERS):
+        return False
+    if _has_marker(query_lower, DATASET_CREATION_MARKERS):
         return True
-    has_creation_verb = any(verb in query_lower for verb in DATASET_CREATION_VERBS)
-    has_dataset_target = any(marker in query_lower for marker in ("dataset", "csv", "table", "dataframe"))
-    return has_creation_verb and has_dataset_target
+    if not _has_marker(query_lower, DATASET_CREATION_VERBS):
+        return False
+    if _has_marker(query_lower, DATASET_TARGET_WORDS):
+        return True
+    if _has_marker(query_lower, ("table",)):
+        return _has_marker(query_lower, TABLE_DATA_HINTS) and not _has_marker(
+            query_lower, TABLE_NON_DATA_HINTS
+        )
+    return False
 
 
 def query_requires_dataset_manager(state: ResearchState) -> bool:
@@ -315,7 +386,7 @@ def query_requires_dataset_manager(state: ResearchState) -> bool:
         "key trends",
         "factors",
     )
-    is_conceptual = any(marker in query_lower for marker in conceptual_markers)
+    is_conceptual = _has_marker(query_lower, conceptual_markers)
 
     # Explicit data-action phrases that DO require a dataset
     explicit_data_actions = (
@@ -333,15 +404,15 @@ def query_requires_dataset_manager(state: ResearchState) -> bool:
         "python script",
         "write code",
     )
-    has_explicit_action = any(phrase in query_lower for phrase in explicit_data_actions)
+    has_explicit_action = _has_marker(query_lower, explicit_data_actions)
 
     # If conceptual AND no explicit data action, skip dataset_manager
     if is_conceptual and not has_explicit_action:
         return False
 
     # Otherwise, use the standard signal check
-    has_dataset_signal = any(marker in query_lower for marker in DATASET_REQUEST_MARKERS)
-    has_code_signal = any(marker in query_lower for marker in CODE_OR_ANALYSIS_MARKERS)
+    has_dataset_signal = _has_marker(query_lower, DATASET_REQUEST_MARKERS)
+    has_code_signal = _has_marker(query_lower, CODE_OR_ANALYSIS_MARKERS)
     return bool(has_dataset_signal and has_code_signal)
 
 
@@ -349,7 +420,7 @@ def query_is_dataset_creation_only(query: str) -> bool:
     query_lower = query.lower()
     if not _is_dataset_creation_request(query_lower):
         return False
-    return not any(marker in query_lower for marker in POST_CREATION_WORK_MARKERS)
+    return not _has_marker(query_lower, POST_CREATION_WORK_MARKERS)
 
 
 def _coerce_rows(raw_rows: list[Any], width: int) -> list[list[Any]]:
@@ -382,13 +453,17 @@ def _validate_dataset_spec(spec: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _build_fallback_dataset_spec(query: str) -> dict[str, Any]:
+def _build_fallback_dataset_spec(query: str) -> dict[str, Any] | None:
+    """A canned placeholder for the topics we have a template for, else None.
+
+    Any other topic used to get a generic Date/Category/Value table that was
+    reported as the requested dataset.
+    """
     query_lower = query.lower()
-    # Simple hardcoded fallback templates for resilience
     if "stock" in query_lower or "price" in query_lower:
         rows = [["2026-03-02", 101.10, 101.50, 99.80, 101.10, 1200000]]
         for i in range(1, 10):
-            rows.append([f"2026-03-0{2+i}", 101.1+i, 102.3+i, 100.7+i, 101.9+i, 1100000+i*1000])
+            rows.append([f"2026-03-{2+i:02d}", 101.1+i, 102.3+i, 100.7+i, 101.9+i, 1100000+i*1000])
         return {
             "filename": "stock_prices_fallback.csv",
             "summary": "Synthetic daily stock prices.",
@@ -425,15 +500,7 @@ def _build_fallback_dataset_spec(query: str) -> dict[str, Any]:
             "rows": rows,
         }
 
-    # Default fallback
-    columns = ["Date", "Category", "Value", "Notes"]
-    rows = [[f"2026-03-0{i}", "A", 10 + i, "Synthetic data"] for i in range(1, 11)]
-    return {
-        "filename": "generated_dataset_fallback.csv",
-        "summary": "Synthetic general-purpose dataset.",
-        "columns": columns,
-        "rows": rows,
-    }
+    return None
 
 
 def _build_reuse_artifact(
@@ -455,17 +522,19 @@ def _build_reuse_artifact(
     }
 
 
+@log_model_switches
 def dataset_manager_node(state: ResearchState) -> dict:
     query = state["query"]
     llm = get_llm()
 
     try:
         selected_dataset_path = state.get("selected_dataset_path")
+        is_creation = _is_dataset_creation_request(query.lower())
 
         # ✅ Reuse explicitly selected dataset
         if selected_dataset_path and Path(str(selected_dataset_path)).exists():
             selected_path = str(selected_dataset_path)
-            if not _is_dataset_creation_request(query.lower()):
+            if not is_creation:
                 inspected = inspect_dataset_file(selected_path)
                 return {
                     "selected_dataset_path": selected_path,
@@ -482,9 +551,31 @@ def dataset_manager_node(state: ResearchState) -> dict:
                     "agent_log": [f"DatasetManager reused '{selected_path}'"],
                 }
 
+        # ✅ A request to create data gets new data. It used to fall through
+        # to the fuzzy matcher below and reuse any loosely related file. Only
+        # the identical request reuses its earlier result.
+        if is_creation:
+            previous = find_generated_dataset(query, exact_only=True)
+            if previous is not None:
+                previous_path = str(previous["path"])
+                return {
+                    "selected_dataset_path": previous_path,
+                    "dataset_outputs": [
+                        _build_reuse_artifact(
+                            previous_path,
+                            query,
+                            str(previous.get("summary", "Previously generated dataset.")),
+                            "Reused the dataset generated earlier for this same request.",
+                            columns=list(previous.get("columns", [])),
+                            row_count=previous.get("row_count"),
+                        )
+                    ],
+                    "agent_log": [f"DatasetManager reused '{previous_path}' (same request as before)"],
+                }
+
         # ✅ Check for compatible dataset in available_datasets
         available_datasets = state.get("available_datasets", [])
-        if available_datasets:
+        if available_datasets and not is_creation:
             best_local_path = choose_dataset_for_query(query, available_datasets)
             if best_local_path:
                 inspected = inspect_dataset_file(best_local_path)
@@ -517,6 +608,12 @@ def dataset_manager_node(state: ResearchState) -> dict:
                     row_count=result.get("rows", 0),
                 )
                 final_path = str(dataset_entry["path"])
+                creation_note = "Generated via self-correcting LLM pipeline"
+                if not is_creation:
+                    creation_note = (
+                        "No matching local dataset was found, so a synthetic dataset was "
+                        "generated. Results computed from it are illustrative, not real data."
+                    )
                 return {
                     "selected_dataset_path": final_path,
                     "dataset_outputs": [
@@ -525,7 +622,7 @@ def dataset_manager_node(state: ResearchState) -> dict:
                             "source_query": query,
                             "status": "created",
                             "summary": str(dataset_entry.get("summary", "Successfully generated dataset")),
-                            "note": "Generated via self-correcting LLM pipeline",
+                            "note": creation_note,
                             "row_count": dataset_entry.get("row_count"),
                             "columns": dataset_entry.get("columns"),
                         }
@@ -537,6 +634,18 @@ def dataset_manager_node(state: ResearchState) -> dict:
         except Exception as e:
             # 🛑 Hardcoded Fallback
             spec = _build_fallback_dataset_spec(query)
+            if spec is None:
+                return {
+                    "dataset_outputs": [
+                        {
+                            "status": "error",
+                            "source_query": query,
+                            "note": f"The dataset could not be generated: {e}",
+                        }
+                    ],
+                    "error_log": [f"DatasetManager could not generate the dataset: {e}"],
+                    "agent_log": ["DatasetManager failed: no dataset was created"],
+                }
             csv_content = build_dataset_csv(spec["columns"], spec["rows"])
             dataset_entry = save_generated_dataset(
                 filename=spec["filename"],
@@ -545,6 +654,7 @@ def dataset_manager_node(state: ResearchState) -> dict:
                 summary=spec["summary"],
                 columns=spec["columns"],
                 row_count=len(spec["rows"]),
+                reusable=False,
             )
             created_path = str(dataset_entry["path"])
             return {
@@ -555,12 +665,15 @@ def dataset_manager_node(state: ResearchState) -> dict:
                         "source_query": query,
                         "status": "created",
                         "summary": str(dataset_entry.get("summary")),
-                        "note": f"Fallback due to: {str(e)}",
+                        "note": (
+                            "Built-in placeholder data, not generated for this request, "
+                            f"because generation failed: {e}"
+                        ),
                         "row_count": len(spec["rows"]),
                         "columns": spec["columns"],
                     }
                 ],
-                "agent_log": [f"DatasetManager created fallback '{created_path}'"],
+                "agent_log": [f"DatasetManager used placeholder data '{created_path}'"],
             }
 
     except Exception as exc:

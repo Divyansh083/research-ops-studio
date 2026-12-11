@@ -7,15 +7,30 @@ import textwrap
 
 from langchain_core.prompts import ChatPromptTemplate
 
-from app.graph.llm import get_llm
+from app.graph.llm import get_llm, invoke_complete
+from app.graph.model_fallback import log_model_switches
 from app.graph.state import ResearchState
-from app.sandbox import validate_code, get_policy
+from app.graph.text_match import has_marker
+from app.sandbox import SecurityPolicy, validate_code
 from app.tools.dataset_registry import (
+    TABULAR_EXTENSIONS,
     choose_dataset_for_query,
     inspect_dataset_file,
     prepare_dataset_for_code_exec,
 )
-from app.sandbox.executor import execute_code
+from app.sandbox.executor import _resolve_default_policy, execute_code
+
+# Each failed attempt (security block or runtime error) gets up to this many
+# LLM repairs before the subtask is reported as failed.
+MAX_FIX_ATTEMPTS = 2
+
+SANDBOX_RULES = """Sandbox rules (code that breaks them is rejected before it runs):
+- Do not import sys, os.system, subprocess, socket, shutil, pickle, importlib or builtins.
+- Do not call exit(), quit() or sys.exit(): let the script end normally.
+- Do not use eval, exec, compile, getattr/setattr, globals, locals, vars or type().
+- No network access: no requests, urllib or reading URLs with pandas.
+- Write output files only to the current working directory (relative paths).
+- Save charts with plt.savefig("name.png"); do not rely on plt.show()."""
 
 CODE_PROMPT = ChatPromptTemplate.from_messages(
     [
@@ -28,6 +43,9 @@ Print the answer and any key findings to stdout.
 You are encouraged to generate relevant files (CSV, PDF, PNG, JSON) in the current directory if they help the research.
 Never invent or simulate data. If the task does not provide data, do not fabricate an example.
 If a local dataset is provided, use it.
+
+{sandbox_rules}
+
 Return only executable Python code.""",
         ),
         ("human", "Subtask: {subtask}\n\nDataset context:\n{dataset_context}"),
@@ -45,9 +63,13 @@ IMPORTANT DEBUGGING RULES:
 1. If the error is `ValueError: 'yerr' must not contain negative values` or similar matplotlib bounds errors, the calculated error values are negative (e.g. tracking distance to a min/max outside the current result). Use `np.abs(yerr)` or `np.maximum(0, yerr)` to guarantee all error margins are positive float values.
 2. If the error is a `KeyError`, verify you are using the exact column names provided in the dataset context.
 3. If the error is `FileNotFoundError`, strictly use the provided `DATASET_PATH` without prepending directories.
-4. Do NOT attempt to remove the sandbox safe preamble at the top of the file. Leave the imports intact.
-5. Do NOT use eval(), exec(), __import__(), subprocess, os.system(), or any blocked operations.
-6. Only use safe libraries: pandas, numpy, matplotlib, and standard lib.
+4. If the error is a security policy violation, rewrite the script without the
+   blocked construct; do not try to work around the check.
+5. If the error is "PermissionError: Sandbox policy", the script tried to touch
+   files outside the working directory or the network: use relative paths only.
+6. Only use safe libraries: pandas, numpy, matplotlib, openpyxl, pyarrow and the standard library.
+
+{sandbox_rules}
 
 Return ONLY the corrected, raw Python code. Do not wrap it in markdown formatting or ```python fences. Provide zero explanation.""",
         ),
@@ -119,41 +141,81 @@ def _combine_notes(*notes: str | None) -> str | None:
     return " | ".join(cleaned)
 
 
+COMPUTATION_MARKERS = (
+    "calculate",
+    "compute",
+    "plot",
+    "chart",
+    "graph",
+    "table",
+    "statistics",
+    "statistical",
+    "numeric",
+    "numerical",
+    "trend",
+    "benchmark",
+    "data",
+    "dataset",
+    "csv",
+    "dataframe",
+    "analyze",
+    "analyse",
+    "analysis",
+    "visualize",
+    "visualise",
+    "visualization",
+    "average",
+    "mean",
+    "median",
+    "mode",
+    "sum",
+    "total",
+    "percent",
+    "percentage",
+    "ratio",
+    "growth",
+    "interest",
+    "forecast",
+    "regression",
+    "correlation",
+    "distribution",
+    "count",
+    "variance",
+    "standard deviation",
+    "probability",
+    "compound",
+    "histogram",
+    "scatter",
+    "simulate",
+    "simulation",
+    "aggregate",
+    "group by",
+    "pivot",
+    "quantile",
+    "percentile",
+)
+
+
 def _is_computational_request(text: str) -> bool:
     text_lower = text.lower()
-    
+
     # If the subtask is ONLY about creation/mocking without analysis, skip it.
     # DatasetManager already handles the initial creation.
     creation_only = any(marker in text_lower for marker in ("create a dataset", "generate a dataset", "make a dataset"))
-    has_analysis = any(marker in text_lower for marker in ("plot", "calculate", "analyze", "analyse", "statistic", "trend", "chart"))
-    
+    has_analysis = has_marker(text_lower, ("plot", "calculate", "analyze", "analyse", "statistic", "trend", "chart"))
+
     if creation_only and not has_analysis:
         return False
-        
-    markers = (
-        "calculate",
-        "compute",
-        "plot",
-        "chart",
-        "graph",
-        "table",
-        "statistics",
-        "numeric",
-        "numerical",
-        "trend",
-        "benchmark",
-        "data",
-        "csv",
-        "analyze numbers",
-        "analyse numbers",
-        "dataframe",
-    )
-    return any(marker in text_lower for marker in markers)
+
+    # Whole words only ("data" used to match "update" and "metadata"), and
+    # common numeric asks like "average" or "compound interest" now count.
+    return has_marker(text_lower, COMPUTATION_MARKERS)
 
 
 def _choose_dataset_path(state: ResearchState, subtask: str) -> str | None:
     selected = state.get("selected_dataset_path")
-    if selected and Path(selected).exists():
+    # A selected PDF or Word file is a RAG document, not data for pandas.
+    if selected and Path(selected).exists() and Path(selected).suffix.lower() in TABULAR_EXTENSIONS:
         return str(Path(selected).resolve())
 
     available = [
@@ -240,20 +302,25 @@ def _build_dataset_context(
     )
 
 
-def _validate_code_security(code: str) -> tuple[bool, str | None, list[str]]:
+def _validate_code_security(
+    code: str,
+    policy: SecurityPolicy | None = None,
+) -> tuple[bool, str | None, list[str], bool]:
     """Run the sandbox AST security validator against generated code.
 
-    Returns (is_safe, block_reason_or_none, warning_messages).
+    Uses the configured policy (CODE_SANDBOX_POLICY plus overrides); the
+    standard preset was hard-coded here, so "strict" never applied to agent code.
+
+    Returns (is_safe, block_reason_or_none, warning_messages, is_syntax_error).
     """
-    policy = get_policy()
-    result = validate_code(code, policy)
+    result = validate_code(code, policy or _resolve_default_policy())
     warnings = [v.detail for v in result.warnings]
     if not result.is_safe:
-        block_reason = "; ".join(v.detail for v in result.blocking_violations)
-        return False, block_reason, warnings
-    return True, None, warnings
-
-
+        blocking = result.blocking_violations
+        block_reason = "; ".join(v.detail for v in blocking)
+        syntax_only = all(v.rule == "syntax_error" for v in blocking)
+        return False, block_reason, warnings, syntax_only
+    return True, None, warnings, False
 
 
 def _contains_placeholder_columns(code: str) -> bool:
@@ -430,16 +497,15 @@ def _inject_dataset_path(code: str, dataset_path: str | None) -> tuple[str, str 
     return updated, None
 
 
-def _looks_like_runtime_error(output: str) -> bool:
-    output_lower = output.lower()
-    return (
-        "traceback" in output_lower 
-        or "error" in output_lower 
-        or "exception" in output_lower
-        or "exited with code" in output_lower
-    )
+def _prepare_generated_code(raw: str, dataset_path: str | None) -> tuple[str, str | None, str | None]:
+    """Strip fences and trailing prose, then point the script at the dataset."""
+    code = _strip_code_fences(raw)
+    code, cleanup_note = _longest_valid_python_prefix(code)
+    code, dataset_note = _inject_dataset_path(code, dataset_path)
+    return code, cleanup_note, dataset_note
 
 
+@log_model_switches
 def code_exec_node(state: ResearchState) -> dict:
     subtask = state.get("subtask", state["query"])
     subtask_id = state.get("subtask_id", subtask)
@@ -452,6 +518,7 @@ def code_exec_node(state: ResearchState) -> dict:
 
     try:
         llm = get_llm()
+        policy = _resolve_default_policy()
         (
             dataset_context,
             dataset_path,
@@ -459,17 +526,17 @@ def code_exec_node(state: ResearchState) -> dict:
             dataset_context_note,
             dataset_info,
         ) = _build_dataset_context(state, subtask)
-        response = llm.invoke(
+        generated = invoke_complete(
+            llm,
             CODE_PROMPT.format_messages(
                 subtask=subtask,
                 dataset_context=dataset_context,
-            )
+                sandbox_rules=SANDBOX_RULES,
+            ),
         )
-        code = _strip_code_fences(str(response.content))
+        code, cleanup_note, dataset_note = _prepare_generated_code(generated, dataset_path)
         if not code:
             raise ValueError("Generated code was empty")
-        code, cleanup_note = _longest_valid_python_prefix(code)
-        code, dataset_note = _inject_dataset_path(code, dataset_path)
         schema_fallback_note: str | None = None
         if dataset_path and dataset_info and (
             _contains_placeholder_columns(code)
@@ -481,167 +548,139 @@ def code_exec_node(state: ResearchState) -> dict:
                 "based on the actual dataset"
             )
 
-        # ── Sandbox Security Validation (replaces ad-hoc checks) ───────
-        is_safe, block_reason, security_warnings = _validate_code_security(code)
-        security_note: str | None = None
+        # One loop for both failure kinds. A security block used to end the
+        # subtask at once (a stray `import sys` or `exit()` lost the whole
+        # analysis), and success was guessed from the output text, so any
+        # output containing the word "error" was treated as a failure.
+        fixes = 0
+        status = "error"
+        output = ""
+        failure = ""
+        artifacts: list[str] = []
+        security_warnings: list[str] = []
+        while True:
+            is_safe, block_reason, security_warnings, syntax_error = _validate_code_security(code, policy)
+            if is_safe:
+                exec_result = execute_code(code, policy=policy, skip_validation=True)
+                if exec_result.blocked and "auto-setup" in (exec_result.blocked_reason or ""):
+                    raise RuntimeError(exec_result.blocked_reason)
+                result = exec_result.to_dict()
+                output = result["output"]
+                artifacts = list(result.get("artifacts", []))
+                if exec_result.success:
+                    status = "success"
+                    break
+                status = "blocked" if exec_result.blocked else "error"
+                failure = output
+            else:
+                status = "error" if syntax_error else "blocked"
+                output = ""
+                artifacts = []
+                failure = (
+                    f"The script is not valid Python: {block_reason}"
+                    if syntax_error
+                    else f"Security policy violation: {block_reason}"
+                )
 
-        if security_warnings:
-            security_note = f"Security warnings: {'; '.join(security_warnings)}"
-
-        if not is_safe:
-            message = f"CodeExec blocked by security policy: {block_reason}"
-            return {
-                "code_outputs": [
-                    {
-                        "code": code,
-                        "output": "",
-                        "error": message,
-                        "status": "blocked",
-                        "note": _combine_notes(
-                            "Code blocked by sandbox security policy",
-                            block_reason,
-                            dataset_context_note,
-                            dataset_note,
-                            cleanup_note,
-                            schema_fallback_note,
-                        ),
-                        "dataset_path": dataset_path,
-                        "dataset_source_path": dataset_source_path,
-                        "artifacts": [],
-                    }
-                ],
-                "completed_subtasks": [subtask_id],
-                "error_log": [message],
-                "agent_log": [
-                    f"CodeExec BLOCKED for '{subtask}': {block_reason}",
-                ],
-            }
-
-        try:
-            ast.parse(code)
-        except SyntaxError as exc:
-            message = f"CodeExec generated invalid Python and was skipped: {exc}"
-            return {
-                "code_outputs": [
-                    {
-                        "code": code,
-                        "output": "",
-                        "error": message,
-                        "status": "error",
-                        "note": _combine_notes(
-                            "Generated code was not executable Python",
-                            dataset_context_note,
-                            dataset_note,
-                            cleanup_note,
-                            schema_fallback_note,
-                        ),
-                        "dataset_path": dataset_path,
-                        "dataset_source_path": dataset_source_path,
-                        "artifacts": [],
-                    }
-                ],
-                "completed_subtasks": [subtask_id],
-                "error_log": [message],
-                "agent_log": [f"CodeExec agent failed for '{subtask}'"],
-            }
-
-        # We pass skip_validation=True because we already validated above.
-        _exec_res = execute_code(code, skip_validation=True)
-        if _exec_res.blocked and "auto-setup" in (_exec_res.blocked_reason or ""):
-            raise RuntimeError(_exec_res.blocked_reason)
-        result = _exec_res.to_dict()
-        output = result["output"]
-        artifacts = result.get("artifacts", [])
-
-        MAX_RETRIES = 2
-        retry_count = 0
-
-        # Format security context for the fix prompt
-        security_ctx = "\n".join(security_warnings) if security_warnings else "None"
-
-        # Loop retries if we hit runtime errors
-        while _looks_like_runtime_error(output) and retry_count < MAX_RETRIES:
-            retry_count += 1
+            if fixes >= MAX_FIX_ATTEMPTS:
+                break
+            fixes += 1
             try:
-                fix_response = llm.invoke(
+                fixed_raw = invoke_complete(
+                    llm,
                     CODE_FIX_PROMPT.format_messages(
                         subtask=subtask,
                         code=code,
-                        error=output[-3000:],
-                        security_warnings=security_ctx,
+                        error=failure[-3000:],
+                        security_warnings="\n".join(security_warnings) or "None",
                         dataset_context=dataset_context,
-                    )
+                        sandbox_rules=SANDBOX_RULES,
+                    ),
                 )
-                fixed_code = _strip_code_fences(str(fix_response.content))
-                fixed_code, _ = _longest_valid_python_prefix(fixed_code)
-                fixed_code, _ = _inject_dataset_path(fixed_code, dataset_path)
-
-                # Validate the fix against security policy too
-                fix_safe, fix_block, fix_warns = _validate_code_security(fixed_code)
-                if not fix_safe:
-                    # LLM generated unsafe fix — abort retry
-                    break
-
-                _retry_exec_res = execute_code(fixed_code, skip_validation=True)
-                if _retry_exec_res.blocked and "auto-setup" in (_retry_exec_res.blocked_reason or ""):
-                    raise RuntimeError(_retry_exec_res.blocked_reason)
-                retry_result = _retry_exec_res.to_dict()
-                output = retry_result["output"]
-                artifacts = retry_result.get("artifacts", [])
-                code = fixed_code
-                security_warnings = fix_warns
             except Exception:
-                break  # If retry invocation itself fails, break loop
+                break  # the repair call itself failed; report the last attempt
+            fixed_code, _, _ = _prepare_generated_code(fixed_raw, dataset_path)
+            if not fixed_code.strip():
+                break
+            code = fixed_code
 
-        if _looks_like_runtime_error(output):
+        security_note = (
+            f"Security warnings: {'; '.join(security_warnings)}" if security_warnings else None
+        )
+        retry_note = f"after {fixes} fix attempt(s)" if fixes else None
+        base_output = {
+            "code": code,
+            "dataset_path": dataset_path,
+            "dataset_source_path": dataset_source_path,
+            "artifacts": artifacts,
+        }
+
+        if status == "success":
             return {
                 "code_outputs": [
                     {
-                        "code": code,
+                        **base_output,
                         "output": output,
-                        "error": output,
-                        "status": "error",
+                        "error": None,
+                        "status": "success",
                         "note": _combine_notes(
-                            f"Execution failed (after {retry_count} retries)",
+                            f"Execution succeeded {retry_note}" if retry_note else "Execution succeeded",
                             security_note,
                             dataset_context_note,
                             dataset_note,
                             cleanup_note,
                             schema_fallback_note,
                         ),
-                        "dataset_path": dataset_path,
-                        "dataset_source_path": dataset_source_path,
-                        "artifacts": artifacts,
                     }
                 ],
                 "completed_subtasks": [subtask_id],
-                "error_log": [f"CodeExec agent runtime error: {output[-1000:]}"],
-                "agent_log": [f"CodeExec agent failed for '{subtask}'"],
+                "agent_log": [f"CodeExec agent completed for '{subtask}'"],
             }
 
-        status_msg = f"Execution succeeded after {retry_count} retries" if retry_count > 0 else "Execution succeeded"
+        if status == "blocked":
+            message = f"CodeExec blocked by security policy: {failure.removeprefix('Security policy violation: ')}"
+            return {
+                "code_outputs": [
+                    {
+                        **base_output,
+                        "output": output,
+                        "error": message,
+                        "status": "blocked",
+                        "note": _combine_notes(
+                            "Code blocked by sandbox security policy",
+                            retry_note,
+                            dataset_context_note,
+                            dataset_note,
+                            cleanup_note,
+                            schema_fallback_note,
+                        ),
+                    }
+                ],
+                "completed_subtasks": [subtask_id],
+                "error_log": [message],
+                "agent_log": [f"CodeExec BLOCKED for '{subtask}': {failure[:300]}"],
+            }
+
         return {
             "code_outputs": [
                 {
-                    "code": code,
+                    **base_output,
                     "output": output,
-                    "error": None,
-                    "status": "success",
+                    "error": failure,
+                    "status": "error",
                     "note": _combine_notes(
-                        status_msg,
+                        f"Execution failed {retry_note}" if retry_note else "Execution failed",
                         security_note,
                         dataset_context_note,
                         dataset_note,
                         cleanup_note,
                         schema_fallback_note,
                     ),
-                    "dataset_path": dataset_path,
-                    "dataset_source_path": dataset_source_path,
-                    "artifacts": artifacts,
                 }
             ],
             "completed_subtasks": [subtask_id],
-            "agent_log": [f"CodeExec agent completed for '{subtask}'"],
+            "error_log": [f"CodeExec agent runtime error: {failure[-1000:]}"],
+            "agent_log": [f"CodeExec agent failed for '{subtask}'"],
         }
     except Exception as exc:
         return {

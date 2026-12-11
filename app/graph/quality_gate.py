@@ -9,7 +9,7 @@ from dataclasses import dataclass, field
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_core.output_parsers import JsonOutputParser
 
-from app.graph.llm import get_llm
+from app.graph.llm import get_llm, invoke_bounded
 from app.core.config import settings
 
 
@@ -52,11 +52,29 @@ If the output is solid, set feedback to "No issues detected." """,
 )
 
 
+# How much of a long output the evaluator sees: the start, plus the end, so it
+# can tell a finished report from one that was cut off.
+EVAL_HEAD_CHARS = 9000
+EVAL_TAIL_CHARS = 2000
+
+
+def _excerpt_for_evaluation(output: str) -> str:
+    if len(output) <= EVAL_HEAD_CHARS + EVAL_TAIL_CHARS:
+        return output
+    omitted = len(output) - EVAL_HEAD_CHARS - EVAL_TAIL_CHARS
+    return (
+        output[:EVAL_HEAD_CHARS]
+        + f"\n\n[... {omitted} characters omitted for length; the output continues ...]\n\n"
+        + output[-EVAL_TAIL_CHARS:]
+    )
+
+
 def evaluate_quality(
     query: str,
     output: str,
     context_type: str = "research_report",
     attempt: int = 1,
+    min_score: float | None = None,
 ) -> QualityVerdict:
     """Evaluate LLM output quality against the original query.
 
@@ -65,6 +83,7 @@ def evaluate_quality(
         output: The LLM-generated text to evaluate.
         context_type: What kind of output this is (e.g. "summary", "research_report").
         attempt: Which attempt number this evaluation is for.
+        min_score: Pass threshold; None uses QUALITY_GATE_MIN_SCORE.
 
     Returns:
         QualityVerdict with pass/fail, score, and actionable feedback.
@@ -79,15 +98,19 @@ def evaluate_quality(
 
     try:
         llm = get_llm()
-        # Truncate output to avoid blowing token limits on the evaluator
-        truncated_output = output[:4000] if len(output) > 4000 else output
+        # A plain output[:4000] cut made every long report look unfinished,
+        # which failed "completeness" and triggered needless rewrites.
+        truncated_output = _excerpt_for_evaluation(output)
 
-        response = llm.invoke(
+        response = invoke_bounded(
+            llm,
             EVALUATOR_PROMPT.format_messages(
                 query=query,
                 context_type=context_type,
                 output=truncated_output,
-            )
+            ),
+            # A finished report should not wait on its own review.
+            allow_wait=False,
         )
 
         result = JsonOutputParser().parse(str(response.content))
@@ -113,7 +136,8 @@ def evaluate_quality(
 
         # Hard floor: if ANY criterion is critically low (≤ 2), fail regardless of average
         has_critical_failure = any(v <= 2.0 for v in criteria.values())
-        passed = avg_score >= settings.quality_gate_min_score and not has_critical_failure
+        threshold = min_score if min_score is not None else settings.quality_gate_min_score
+        passed = avg_score >= threshold and not has_critical_failure
 
         if has_critical_failure and not feedback.startswith("CRITICAL"):
             failed_criteria = [k for k, v in criteria.items() if v <= 2.0]

@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+from langchain_core.messages import HumanMessage
 from langchain_core.prompts import ChatPromptTemplate
 
-from app.graph.llm import get_llm
+from app.graph.evidence import (
+    MAX_CODE_OUTPUT_CHARS,
+    MAX_CODE_SOURCE_CHARS,
+    clip,
+    fit_sections,
+    unique_rag_results,
+    unique_search_results,
+)
+from app.graph.llm import get_llm, invoke_complete, prompt_char_budget
+from app.graph.model_fallback import LLMUnavailableError, log_model_switches
 from app.graph.state import ResearchState
 from app.graph.quality_loop import quality_loop
+from app.graph.text_match import plain_math
 
 SYNTHESISER_PROMPT = ChatPromptTemplate.from_messages(
     [
@@ -26,9 +37,10 @@ For COMPLEX queries, use this structure exactly, ensuring each section is conten
 ## Code Output and Data
 (Detail the mathematical and programmatic results returned by the code agent — ONLY if code was executed)
 ## Sources
-(List all URLs and references)
+(List all URLs and references. Copy URLs exactly; for a source without one give only its title, never a made-up link)
 
 Be extremely factual, analytical, and cite sources throughout.
+Write formulas as plain text such as A = P x (1 + r)^n. Never use LaTeX; the viewer shows it as raw code.
 Only describe code-derived findings when there are successful execution outputs.
 If code was generated but skipped or failed, say that clearly and do not infer hypothetical charts.
 If the code output mentions generated artifacts, list them clearly as visual or data evidence and explain what they represent.
@@ -90,6 +102,12 @@ Use this structure:
 )
 
 
+def _source_label(result: dict) -> str:
+    title = result.get("title") or "Source"
+    url = result.get("url")
+    return f"[{title}]({url})" if url else f"{title} (link not available)"
+
+
 def _has_evidence(state: ResearchState) -> bool:
     if state.get("dataset_outputs"):
         return True
@@ -100,20 +118,21 @@ def _has_evidence(state: ResearchState) -> bool:
     return any(not item.get("error") for item in state.get("code_outputs", []))
 
 
+@log_model_switches
 def synthesiser_node(state: ResearchState) -> dict:
     try:
         summaries_text = "\n\n".join(state.get("summaries", [])) or "No summaries available."
         search_text = "\n".join(
             [
-                f"- [{result.get('title', 'Source')}]({result.get('url', '#')}): "
+                f"- {_source_label(result)}: "
                 f"{result.get('snippet', '')[:300]}"
-                for result in state.get("search_results", [])
+                for result in unique_search_results(state.get("search_results", []))
             ]
         ) or "No web results."
         rag_text = "\n".join(
             [
                 f"- {result.get('source', 'Document')}: {result.get('content', '')[:300]}"
-                for result in state.get("rag_results", [])
+                for result in unique_rag_results(state.get("rag_results", []))
             ]
         ) or "No RAG results."
         dataset_text = "\n".join(
@@ -133,8 +152,8 @@ def synthesiser_node(state: ResearchState) -> dict:
                 (
                     f"Dataset source: {item.get('dataset_source_path', 'N/A')}\n"
                     f"Dataset used in sandbox: {item.get('dataset_path', 'N/A')}\n"
-                    f"```python\n{item.get('code', '')}\n```\n"
-                    f"Output: {item.get('output', '')}\n"
+                    f"```python\n{clip(item.get('code', ''), MAX_CODE_SOURCE_CHARS)}\n```\n"
+                    f"Output: {clip(item.get('output', ''), MAX_CODE_OUTPUT_CHARS)}\n"
                     f"Generated Artifacts: {', '.join(item.get('artifacts', [])) or 'None'}"
                 )
                 for item in state.get("code_outputs", [])
@@ -146,12 +165,13 @@ def synthesiser_node(state: ResearchState) -> dict:
                 f"Status: {item.get('status', 'unknown')}\n"
                 f"Dataset source: {item.get('dataset_source_path', 'N/A')}\n"
                 f"Dataset used in sandbox: {item.get('dataset_path', 'N/A')}\n"
-                f"Note: {item.get('note', item.get('error', ''))}\n"
-                f"```python\n{item.get('code', '')}\n```"
+                f"Note: {clip(str(item.get('note') or item.get('error') or ''), 1000)}\n"
+                f"```python\n{clip(item.get('code', ''), MAX_CODE_SOURCE_CHARS)}\n```"
                 for item in state.get("code_outputs", [])
-                if item.get("code")
+                # Successful runs are already listed, with their code, above.
+                if item.get("code") and item.get("status") != "success"
             ]
-        ) or "No generated code attempts."
+        ) or "No failed code attempts."
 
         # Filter out transient errors
         active_errors = []
@@ -168,73 +188,103 @@ def synthesiser_node(state: ResearchState) -> dict:
         has_evidence = _has_evidence(state)
 
         # === Quality-gated generation ===
+        if has_evidence:
+            sections = {
+                "summaries": summaries_text,
+                "dataset_outputs": dataset_text,
+                "search_results": search_text,
+                "rag_results": rag_text,
+                "code_outputs": code_text,
+                "code_attempts": code_attempts_text,
+                "errors": "\n".join(active_errors) or "No non-fatal errors.",
+            }
+            # Long summaries plus all evidence exceeded Groq's per-request
+            # limit (413 "Request too large"); trim the evidence to fit.
+            budget = prompt_char_budget()
+            if budget is not None:
+                frame = SYNTHESISER_PROMPT.format_messages(query=query, **{k: "" for k in sections})
+                budget -= sum(len(str(m.content)) for m in frame)
+            base_messages = SYNTHESISER_PROMPT.format_messages(
+                query=query, **fit_sections(sections, budget)
+            )
+        else:
+            base_messages = FALLBACK_SYNTHESISER_PROMPT.format_messages(
+                query=query,
+                errors="\n".join(state.get("error_log", [])) or "No tool errors logged.",
+            )
+
         def _generate() -> str:
-            if has_evidence:
-                response = llm.invoke(
-                    SYNTHESISER_PROMPT.format_messages(
-                        query=query,
-                        summaries=summaries_text,
-                        dataset_outputs=dataset_text,
-                        search_results=search_text,
-                        rag_results=rag_text,
-                        code_outputs=code_text,
-                        code_attempts=code_attempts_text,
-                        errors="\n".join(active_errors) or "No non-fatal errors.",
-                    )
-                )
-            else:
-                response = llm.invoke(
-                    FALLBACK_SYNTHESISER_PROMPT.format_messages(
-                        query=query,
-                        errors="\n".join(state.get("error_log", [])) or "No tool errors logged.",
-                    )
-                )
-            return str(response.content)
+            return invoke_complete(llm, base_messages)
+
+        def _regenerate(feedback: str) -> str:
+            # Retry from all the evidence plus the critique. Rewriting a
+            # truncated earlier draft lost facts and invented new ones.
+            return invoke_complete(llm, [*base_messages, HumanMessage(content=feedback)])
 
         loop_result = quality_loop(
             generate_fn=_generate,
             query=query,
             context_type="research_report",
+            regenerate_fn=_regenerate,
         )
 
         # Build agent log with quality metadata
         agent_logs = []
         for verdict in loop_result.history:
             scores = verdict.criteria_scores
-            score_detail = ", ".join(f"{k}={v}" for k, v in scores.items()) if scores else "n/a"
+            if not scores:
+                agent_logs.append(f"Synthesiser attempt {verdict.attempt}: quality check skipped")
+                continue
+            score_detail = ", ".join(f"{k}={v}" for k, v in scores.items())
             status = "accepted" if verdict.passed else "retrying"
             agent_logs.append(
                 f"Synthesiser attempt {verdict.attempt}: quality {verdict.score}/5 "
                 f"({score_detail}) — {status}"
             )
 
+        if not loop_result.passed:
+            agent_logs.append(
+                f"Synthesiser: no attempt met the quality bar; kept the best one "
+                f"({loop_result.final_score}/5)"
+            )
         if has_evidence:
             agent_logs.append("Synthesiser: final report generated successfully")
         else:
             agent_logs.append("Synthesiser: fallback report generated from model knowledge")
 
         return {
-            "final_report": loop_result.output,
+            "final_report": plain_math(loop_result.output),
             "agent_log": agent_logs,
         }
-    except Exception as exc:
-        err_msg = str(exc)
-        
-        # Check if it's a 429 Rate Limit Error
-        if "429" in err_msg or "rate_limit_exceeded" in err_msg:
-            fallback_report = (
-                "# ⚠️ Critical System Notice: Rate Limit Exceeded\n\n"
-                "> The AI model API (Groq) has reached its token limits. The research run was paused to prevent data loss.\n\n"
-                "*Please wait a few minutes before trying the query again, or switch to an alternate model in the configuration.*"
+    except LLMUnavailableError as exc:
+        # The research itself is done by now: hand over its summary instead of
+        # discarding the whole run because the last step found no model.
+        summaries = [
+            text for text in state.get("summaries", []) if not text.startswith("Summary failed:")
+        ]
+        notice = (
+            "# Report Not Written: Model Limits Reached\n\n"
+            f"> {exc}\n\n"
+        )
+        if summaries:
+            report = (
+                notice
+                + "The research finished, but no model was free to write the final report. "
+                "This is the summary of the findings.\n\n"
+                + "\n\n".join(summaries)
             )
+            log = "Synthesiser: no model available, returned the research summary"
         else:
-            fallback_report = (
-                "# Report Generation Failed\n\n"
-                f"**Error Details:**\n```\n{err_msg}\n```\n\n"
-            )
-            
+            report = notice + "Please run the query again once a model is available."
+            log = "Synthesiser: no model available"
         return {
-            "final_report": fallback_report,
+            "final_report": report,
+            "error_log": [f"Synthesiser error: {exc}"],
+            "agent_log": [log],
+        }
+    except Exception as exc:
+        return {
+            "final_report": f"# Report Generation Failed\n\n**Error Details:**\n```\n{exc}\n```\n\n",
             "error_log": [f"Synthesiser error: {exc}"],
             "agent_log": ["Synthesiser: failed, returned formatted error block"],
         }

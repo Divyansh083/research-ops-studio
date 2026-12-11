@@ -3,10 +3,15 @@ from __future__ import annotations
 from langchain_core.output_parsers import JsonOutputParser
 from langchain_core.prompts import ChatPromptTemplate
 from langgraph.types import Send
-from tenacity import retry, stop_after_attempt, wait_fixed
+from tenacity import retry, retry_if_not_exception_type, stop_after_attempt, wait_fixed
 
-from app.graph.llm import get_llm
+from app.graph.llm import get_llm, invoke_bounded
+from app.graph.model_fallback import LLMUnavailableError, log_model_switches
 from app.graph.state import ResearchState, Subtask
+
+# The prompt may return four subtasks; forcing in a web_search or code_exec
+# task and then cutting back to four silently dropped one the LLM had planned.
+MAX_SUBTASKS = 5
 
 SUPERVISOR_PROMPT = ChatPromptTemplate.from_messages(
     [
@@ -188,7 +193,13 @@ def _should_drop_code_exec(query: str) -> bool:
     )
 
 
-@retry(stop=stop_after_attempt(2), wait=wait_fixed(1))
+@retry(
+    stop=stop_after_attempt(2),
+    wait=wait_fixed(1),
+    # FallbackLLM already tried every model; asking again only adds delay.
+    retry=retry_if_not_exception_type(LLMUnavailableError),
+    reraise=True,
+)
 def _decompose_query(query: str, dataset_outputs: list[dict] | None = None) -> list[Subtask]:
     llm = get_llm()
     
@@ -202,13 +213,15 @@ def _decompose_query(query: str, dataset_outputs: list[dict] | None = None) -> l
             for d in valid_datasets:
                 dataset_context += f"- Path: {d.get('path')}\n  Summary: {d.get('summary')}\n  Columns: {', '.join(d.get('columns', []))}\n"
 
-    response = llm.invoke(SUPERVISOR_PROMPT.format_messages(query=query, dataset_context=dataset_context))
+    response = invoke_bounded(
+        llm, SUPERVISOR_PROMPT.format_messages(query=query, dataset_context=dataset_context)
+    )
     result = JsonOutputParser().parse(str(response.content))
     if not isinstance(result, list):
         raise ValueError("LLM did not return a JSON array")
 
     subtasks: list[Subtask] = []
-    for item in result[:4]:
+    for item in result[:MAX_SUBTASKS]:
         if not isinstance(item, dict):
             continue
         agent = str(item.get("agent", "web_search")).strip() or "web_search"
@@ -225,11 +238,11 @@ def _decompose_query(query: str, dataset_outputs: list[dict] | None = None) -> l
         if dataset_available:
             forced_task = f"Analyze the dataset to fulfill: {query}"
         subtasks.insert(0, {"agent": "code_exec", "subtask": forced_task})
-        subtasks = subtasks[:4]
+        subtasks = subtasks[:MAX_SUBTASKS]
 
     if _should_force_web_search(query, subtasks):
         subtasks.insert(0, {"agent": "web_search", "subtask": query})
-        subtasks = subtasks[:4]
+        subtasks = subtasks[:MAX_SUBTASKS]
 
     # Merge any duplicate code_exec subtasks into one comprehensive task
     subtasks = _deduplicate_code_exec(subtasks)
@@ -238,6 +251,7 @@ def _decompose_query(query: str, dataset_outputs: list[dict] | None = None) -> l
         raise ValueError("No valid subtasks were generated")
     return subtasks
 
+@log_model_switches
 def supervisor_node(state: ResearchState) -> dict:
     query = state["query"]
     dataset_outputs = state.get("dataset_outputs", [])

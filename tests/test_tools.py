@@ -143,7 +143,8 @@ def test_generate_filename_title_case():
 
     filename = generate_dataset_filename("create realistic commerce orders")
 
-    assert filename == "Create_Realistic_Commerce_Orders.csv"
+    # Request verbs and filler ("create", "realistic") stay out of the name.
+    assert filename == "Commerce_Orders.csv"
 
 
 def test_save_generated_dataset_uses_generated_folder(tmp_path):

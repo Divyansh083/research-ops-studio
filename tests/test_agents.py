@@ -2,6 +2,8 @@ from unittest.mock import MagicMock, patch
 
 from langchain_core.messages import AIMessage
 
+from app.sandbox.models import SandboxResult
+
 
 def make_state(subtask: str = "Test subtask") -> dict:
     return {
@@ -82,7 +84,7 @@ def test_code_exec_allows_synthetic_data_with_warning(mock_get_llm, mock_run_pyt
             content="import numpy as np\nnp.random.seed(0)\nprint('demo')"
         )
     )
-    mock_run_python.return_value = MagicMock(blocked=False, blocked_reason=None, to_dict=lambda: {"output": "demo", "artifacts": [], "plot_files": []})
+    mock_run_python.return_value = SandboxResult(stdout="demo", return_code=0)
 
     from app.graph.agents.code_exec import code_exec_node
 
@@ -116,7 +118,9 @@ def test_code_exec_handles_missing_local_files_at_runtime(mock_get_llm, mock_run
         )
     )
     # Simulates runtime FileNotFoundError
-    mock_run_python.return_value = MagicMock(blocked=False, blocked_reason=None, to_dict=lambda: {"output": "Traceback: FileNotFoundError: stock_data.csv", "artifacts": [], "plot_files": []})
+    mock_run_python.return_value = SandboxResult(
+        stderr="Traceback: FileNotFoundError: stock_data.csv", return_code=1
+    )
 
     from app.graph.agents.code_exec import code_exec_node
 
@@ -137,7 +141,7 @@ def test_code_exec_trims_trailing_prose_before_execution(mock_get_llm, mock_run_
             )
         )
     )
-    mock_run_python.return_value = MagicMock(blocked=False, blocked_reason=None, to_dict=lambda: {"output": "done", "plot_files": []})
+    mock_run_python.return_value = SandboxResult(stdout="done", return_code=0)
 
     from app.graph.agents.code_exec import code_exec_node
 
@@ -169,7 +173,7 @@ def test_code_exec_uses_selected_dataset_path(
         )
     )
     mock_prepare_dataset.return_value = str(sandbox_dataset_path)
-    mock_run_python.return_value = MagicMock(blocked=False, blocked_reason=None, to_dict=lambda: {"output": "ok", "plot_files": []})
+    mock_run_python.return_value = SandboxResult(stdout="ok", return_code=0)
 
     from app.graph.agents.code_exec import code_exec_node
 
@@ -384,7 +388,7 @@ def test_code_exec_replaces_placeholder_column_analysis_with_schema_aware_script
         )
     )
     mock_prepare_dataset.return_value = str(sandbox_dataset_path)
-    mock_run_python.return_value = MagicMock(blocked=False, blocked_reason=None, to_dict=lambda: {"output": "ROWS 2\nANALYSIS_COMPLETE", "plot_files": []})
+    mock_run_python.return_value = SandboxResult(stdout="ROWS 2\nANALYSIS_COMPLETE", return_code=0)
 
     from app.graph.agents.code_exec import code_exec_node
 

@@ -8,7 +8,9 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 RUNTIME_DIR = PROJECT_ROOT / "tmp" / "launcher"
-MANAGED_PORTS = (8000, 3000)
+API_HOST = os.environ.get("API_HOST", "127.0.0.1")
+API_PORT = int(os.environ.get("API_PORT", "8000"))
+MANAGED_PORTS = (API_PORT, 3000)
 PID_FILES = {
     "backend": RUNTIME_DIR / "backend.pid",
     "frontend": RUNTIME_DIR / "frontend.pid",
@@ -133,36 +135,23 @@ def run():
 
     print("--- Starting Multi-Agent Research Assistant ---")
 
-    # Auto-kill any existing processes on ports 8000 or 3000
-    for port in MANAGED_PORTS:
-        if check_port(port):
-            print(f"[!] Port {port} is occupied. Force-clearing it...")
-            if os.name == "nt":
-                # Robust PowerShell kill for port on Windows
-                subprocess.run(
-                    ["powershell", "-Command", f"Get-NetTCPConnection -LocalPort {port} -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess | ForEach-Object {{ Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue }}"],
-                    capture_output=True,
-                    check=False
-                )
-            else:
-                # Basic lsof/kill for Unix-like
-                subprocess.run(f"lsof -ti:{port} | xargs kill -9", shell=True, capture_output=True, check=False)
-            time.sleep(1) # Give OS time to release port
-
+    # Never kill processes we did not start: another app may own the port.
     conflicts = [port for port in MANAGED_PORTS if check_port(port)]
     if conflicts:
         print_port_conflict_message(conflicts)
         return 1
 
+    # Bind to loopback by default: the API runs generated code, so it must not
+    # be reachable from the LAN unless the user opts in with API_HOST=0.0.0.0.
     backend_cmd = [
         sys.executable,
         "-m",
         "uvicorn",
         "app.main:app",
         "--host",
-        "0.0.0.0",
+        API_HOST,
         "--port",
-        "8000",
+        str(API_PORT),
         "--reload",
         "--reload-dir",
         "app",
@@ -197,7 +186,7 @@ def run():
 
     print("")
     print("Services are running.")
-    print("  - API:      http://localhost:8000")
+    print(f"  - API:      http://{API_HOST}:{API_PORT}")
     print("  - Frontend: http://localhost:3000")
     print("")
     print("Press Ctrl+C to stop both services.")

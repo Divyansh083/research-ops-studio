@@ -63,6 +63,7 @@ export type ResearchSnapshot = {
 
 export type ConfigPayload = {
   llm_model: string;
+  llm_fallback_models?: string[];
   embedding_model: string;
   sandbox_ready: boolean;
   dataset_count: number;

@@ -1,0 +1,17 @@
+# Secrets and local state must never be baked into an image
+.env
+frontend/.env.local
+.git
+.venv
+venv
+.tools
+.cache
+.code_sandbox
+chroma_db
+tmp
+data/uploads
+data/generated
+frontend/node_modules
+frontend/.next
+**/__pycache__
+.pytest_cache

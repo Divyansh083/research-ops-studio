@@ -430,6 +430,17 @@ class TestModels:
 # =========================================================================
 
 
+def _fake_run(stdout: bytes = b"", stderr: bytes = b"", returncode: int = 0):
+    """subprocess.run stand-in: the executor streams output to file handles."""
+
+    def run(cmd, **kwargs):
+        kwargs["stdout"].write(stdout)
+        kwargs["stderr"].write(stderr)
+        return MagicMock(returncode=returncode)
+
+    return run
+
+
 class TestExecutor:
     @patch("app.sandbox.executor.setup_sandbox")
     @patch("app.sandbox.executor.sandbox_ready", return_value=True)
@@ -444,11 +455,7 @@ class TestExecutor:
         mock_build.return_value = {"PATH": "", "MPLBACKEND": "Agg"}
 
         with patch("app.sandbox.executor.subprocess.run") as mock_run:
-            mock_run.return_value = MagicMock(
-                returncode=0,
-                stdout="hello world",
-                stderr="",
-            )
+            mock_run.side_effect = _fake_run(stdout=b"hello world")
             from app.sandbox.executor import execute_code
 
             result = execute_code("print('hello world')\n")
@@ -508,7 +515,7 @@ class TestExecutor:
         mock_build.return_value = {"PATH": "", "MPLBACKEND": "Agg"}
 
         with patch("app.sandbox.executor.subprocess.run") as mock_run:
-            mock_run.return_value = MagicMock(returncode=0, stdout="ok", stderr="")
+            mock_run.side_effect = _fake_run(stdout=b"ok")
             from app.sandbox.executor import execute_code
 
             # This code would normally be blocked, but skip_validation=True

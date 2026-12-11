@@ -1,7 +1,6 @@
 "use client";
 
 import React from "react";
-import { createPortal } from "react-dom";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { ResearchSnapshot } from "../../types/research";
@@ -41,6 +40,26 @@ export function ResultsPanel({
     setIsMounted(true);
   }, []);
 
+  // De-duplicated evidence: parallel subtasks often retrieve the same URL or chunk.
+  const uniqueSearch = React.useMemo(() => {
+    const seen = new Set<string>();
+    return researchState.search_results.filter((r) => {
+      // Some engines hide the address; those results are listed by title.
+      const key = r.url || r.title;
+      if (!key || seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+  }, [researchState.search_results]);
+  const uniqueDocs = React.useMemo(
+    () => Array.from(new Set(researchState.rag_results.map((r) => r.source).filter(Boolean))),
+    [researchState.rag_results],
+  );
+
+  const hasPlots = researchState.code_outputs.some((c) =>
+    c.artifacts?.some((file) => /\.(png|jpg|jpeg|gif|webp|svg)$/i.test(file)),
+  );
+
   // Auto-scroll to bottom when logs change
   React.useEffect(() => {
     if (activeTab === "activity" && logContainerRef.current) {
@@ -70,119 +89,26 @@ export function ResultsPanel({
                 );
               }
               
-              if (deferredReport.includes("Rate Limit Exceeded")) {
-                const dialogContent = (
-                  <div style={{
-                    position: 'fixed',
-                    top: 0, left: 0, right: 0, bottom: 0,
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'center',
-                    background: 'rgba(19, 19, 24, 0.85)', /* match surface */
-                    backdropFilter: 'blur(12px)',
-                    zIndex: 999999,
-                    animation: 'backdropFade 600ms ease-in-out forwards'
-                  }}>
-                    <div style={{
-                      background: 'var(--surface-container-high)',
-                      border: '1px solid rgba(0, 240, 255, 0.15)',
-                      boxShadow: '0 10px 40px rgba(0, 0, 0, 0.5), 0 0 50px rgba(0, 240, 255, 0.05)',
-                      padding: '3rem',
-                      maxWidth: '550px',
-                      width: '90%',
-                      textAlign: 'center',
-                      position: 'relative',
-                      overflow: 'hidden',
-                      borderRadius: '12px',
-                      animation: 'premiumFadeScale 600ms cubic-bezier(0.16, 1, 0.3, 1) forwards'
-                    }}>
-                      <div style={{ position: 'absolute', inset: 0, pointerEvents: 'none', background: 'repeating-linear-gradient(rgba(0,255,255,0.03) 0px, transparent 1px, transparent 2px)', backgroundSize: '100% 3px', zIndex: 0 }}></div>
-                      
-                      <div style={{ position: 'relative', zIndex: 1 }}>
-                        <div style={{
-                          display: 'inline-flex',
-                          alignItems: 'center',
-                          justifyContent: 'center',
-                          width: '64px', height: '64px',
-                          borderRadius: '50%',
-                          background: 'rgba(0, 240, 255, 0.05)',
-                          border: '1px solid rgba(0, 240, 255, 0.2)',
-                          color: 'var(--primary)',
-                          marginBottom: '1.5rem',
-                          boxShadow: '0 0 20px rgba(0, 240, 255, 0.1)'
-                        }}>
-                          <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" style={{ transform: 'translateY(-1px)' }}>
-                            <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z" />
-                            <line x1="12" y1="9" x2="12" y2="13" />
-                            <line x1="12" y1="17" x2="12.01" y2="17" />
-                          </svg>
-                        </div>
-                        
-                        <h2 style={{ color: 'var(--primary)', textTransform: 'uppercase', letterSpacing: '3px', marginBottom: '1rem', fontSize: '1.5rem', fontFamily: 'var(--font-space-grotesk)' }}>
-                          Rate Limit Exceeded
-                        </h2>
-                        
-                        <p style={{ color: '#b9cacb', marginBottom: '2.5rem', lineHeight: 1.6, fontSize: '1rem' }}>
-                          The AI model API has reached its token limits. The research run has been vaulted to prevent data corruption. Please wait a few minutes or switch to an alternate model.
-                        </p>
-                        
-                        <div style={{ display: 'flex', gap: '1rem', justifyContent: 'center' }}>
-                          <button 
-                            onClick={() => setActiveTab('activity')}
-                            style={{
-                              background: 'transparent',
-                              border: '1px solid var(--ghost-border)',
-                              color: '#b9cacb',
-                              padding: '0.75rem 1.5rem',
-                              cursor: 'pointer',
-                              textTransform: 'uppercase',
-                              letterSpacing: '2px',
-                              fontSize: '0.75rem',
-                              fontWeight: 'bold',
-                              transition: 'all 0.2s',
-                              borderRadius: '4px'
-                            }}
-                            onMouseOver={(e) => { e.currentTarget.style.background = 'rgba(255,255,255,0.05)'; e.currentTarget.style.color = '#fff' }}
-                            onMouseOut={(e) => { e.currentTarget.style.background = 'transparent'; e.currentTarget.style.color = '#b9cacb' }}
-                          >
-                            View Logs
-                          </button>
-                          <button 
-                            onClick={() => window.location.reload()}
-                            style={{
-                              background: 'var(--primary)',
-                              border: 'none',
-                              color: '#002022',
-                              padding: '0.75rem 1.5rem',
-                              cursor: 'pointer',
-                              textTransform: 'uppercase',
-                              letterSpacing: '2px',
-                              fontSize: '0.75rem',
-                              fontWeight: 'bold',
-                              boxShadow: '0 0 15px rgba(0, 240, 255, 0.4)',
-                              transition: 'all 0.2s',
-                              borderRadius: '4px'
-                            }}
-                            onMouseOver={(e) => { e.currentTarget.style.boxShadow = '0 0 25px rgba(0, 240, 255, 0.8)'; e.currentTarget.style.transform = 'scale(1.02)' }}
-                            onMouseOut={(e) => { e.currentTarget.style.boxShadow = '0 0 15px rgba(0, 240, 255, 0.4)'; e.currentTarget.style.transform = 'scale(1)' }}
-                          >
-                            Acknowledge
-                          </button>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-                );
-                
-                return isMounted ? createPortal(dialogContent, document.body) : null;
-              }
-              
               return (
                 <article>
                   <div className="report-content report-markdown">
-                    <ReactMarkdown remarkPlugins={[remarkGfm]}>{deferredReport}</ReactMarkdown>
+                    <ReactMarkdown
+                      remarkPlugins={[remarkGfm]}
+                      components={{
+                        // The model embeds charts by bare file name, which loads
+                        // nothing. They are shown under Generated Visualizations.
+                        img: ({ src, alt }) =>
+                          typeof src === "string" && /^https?:/.test(src) ? (
+                            <img src={src} alt={alt ?? ""} />
+                          ) : (
+                            <em>{[alt || "Chart", hasPlots ? "(shown below)" : ""].join(" ").trim()}</em>
+                          ),
+                      }}
+                    >
+                      {deferredReport}
+                    </ReactMarkdown>
                     
-                    {researchState.code_outputs?.some(c => c.artifacts?.length) && (
+                    {hasPlots && (
                       <div className="report-plots">
                         <h2 className="mt-8 mb-6">Generated Visualizations</h2>
                         <div className="plot-gallery">
@@ -197,6 +123,26 @@ export function ResultsPanel({
                               />
                             ))}
                         </div>
+                      </div>
+                    )}
+
+                    {(uniqueSearch.length > 0 || uniqueDocs.length > 0) && (
+                      <div className="report-sources">
+                        <h2 className="mt-8 mb-6">Evidence Sources</h2>
+                        <ul>
+                          {uniqueSearch.map((r) => (
+                            <li key={`src-${r.url || r.title}`}>
+                              {r.url ? (
+                                <a href={r.url} target="_blank" rel="noopener noreferrer">{r.title || r.url}</a>
+                              ) : (
+                                r.title
+                              )}
+                            </li>
+                          ))}
+                          {uniqueDocs.map((doc) => (
+                            <li key={`doc-${doc}`}>Internal document: {doc.split(/[\\/]/).pop()}</li>
+                          ))}
+                        </ul>
                       </div>
                     )}
                   </div>
@@ -302,6 +248,17 @@ export function ResultsPanel({
                 {isMounted ? "No agent activity logged yet. Standby for initialization..." : "Initializing stream..."}
               </div>
             )}
+
+            {researchState.error_log.length > 0 && (
+              <div className="error-list" role="status" aria-live="polite">
+                <p className="eyebrow">Errors ({researchState.error_log.length})</p>
+                <ul>
+                  {researchState.error_log.map((err, idx) => (
+                    <li key={`err-${idx}`}>{err}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
           </Card>
         </div>
       )}
@@ -391,7 +348,8 @@ export function ResultsPanel({
           <Card variant="panel">
             <p className="eyebrow">Research Artifacts</p>
           <div className="artifacts-grid" style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(min(100%, 300px), 1fr))', gap: '1.5rem' }}>
-              {researchState.dataset_outputs.map((dataset, idx) => (
+              {/* A failed request has no file; its reason is in the error list. */}
+              {researchState.dataset_outputs.filter((dataset) => dataset.path).map((dataset, idx) => (
                 <Card variant="artifact" key={`artifact-ds-${idx}`} style={{ position: 'relative', overflow: 'hidden', padding: '1.5rem', border: '1px solid rgba(255,255,255,0.05)', transition: 'border-color 0.3s ease' }} onMouseOver={(e) => (e.currentTarget.style.borderColor = 'rgba(0, 255, 255, 0.3)')} onMouseOut={(e) => (e.currentTarget.style.borderColor = 'rgba(255,255,255,0.05)')}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', marginBottom: '1.5rem' }}>
                     <span style={{ background: 'rgba(0, 255, 255, 0.1)', color: '#00ffff', fontSize: '0.625rem', padding: '0.2rem 0.5rem', fontWeight: 'bold', letterSpacing: '1px', borderRadius: '2px', border: '1px solid rgba(0, 255, 255, 0.3)' }}>DATASET</span>
@@ -449,7 +407,7 @@ export function ResultsPanel({
                               <span style={{ fontSize: '0.625rem', fontWeight: 'bold', color: accentColor }}>{ext}</span>
                             </div>
                             <div style={{ minWidth: 0, flex: 1 }}>
-                              <div style={{ fontSize: '0.75rem', fontFamily: 'monospace', color: '#ffffff', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{file}</div>
+                              <div title={file} style={{ fontSize: '0.75rem', fontFamily: 'monospace', color: '#ffffff', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{file.split('/').pop()}</div>
                               <div style={{ fontSize: '0.5625rem', color: '#767576', fontFamily: 'var(--font-space-grotesk)', textTransform: 'uppercase', letterSpacing: '1px', marginTop: '0.25rem' }}>Generated Output</div>
                             </div>
                           </div>

@@ -83,8 +83,8 @@ _ALWAYS_BLOCKED_MODULES: set[str] = {
     "socketserver",
     # Serialisation exploits
     "pickle", "shelve", "marshal",
-    # System internals
-    "importlib", "runpy", "pkgutil",
+    # System internals ("builtins" exposes eval/exec under another name)
+    "importlib", "runpy", "pkgutil", "builtins",
     "gc", "sys", "sysconfig", "syslog",
     "resource", "mmap", "fcntl",
     # Unsafe I/O
@@ -117,6 +117,22 @@ _BLOCKED_ATTRIBUTES: set[str] = {
     "__class__",
     "__reduce__",
     "__reduce_ex__",
+    "__dict__",       # builtins.__dict__["eval"] and similar lookups
+    # Generic attribute access by string bypasses every name-based check.
+    "__getattribute__",
+    "__setattr__",
+    "__delattr__",
+    # Closures and frames reach the preamble's guard state and its globals.
+    "__closure__",
+    "cell_contents",
+    "f_globals",
+    "f_locals",
+    "f_builtins",
+    "f_back",
+    "gi_frame",
+    "cr_frame",
+    "ag_frame",
+    "tb_frame",
 }
 
 _BLOCKED_CALLS: set[str] = {
@@ -134,12 +150,25 @@ _BLOCKED_CALLS: set[str] = {
     "os.spawn",
     "os.spawnl",
     "os.spawnle",
+    "os.spawnlp",
+    "os.spawnlpe",
+    "os.spawnv",
+    "os.spawnve",
+    "os.spawnvp",
+    "os.spawnvpe",
+    "os.posix_spawn",
+    "os.posix_spawnp",
+    "os.startfile",
     "os.fork",
+    "os.forkpty",
     "os.kill",
+    "os.killpg",
     "os.remove",
     "os.unlink",
     "os.rmdir",
     "os.rename",
+    "os.replace",
+    "os.truncate",
     "os.chmod",
     "os.chown",
     "os.link",
@@ -208,11 +237,14 @@ PERMISSIVE_POLICY = SecurityPolicy(
     name="permissive",
     blocked_modules={
         "subprocess", "multiprocessing", "ctypes",
-        "pty", "termios",
+        "pty", "termios", "builtins",
     },
     allowed_modules=None,
     blocked_builtins={"eval", "exec", "compile", "__import__", "breakpoint"},
-    blocked_attributes={"__subclasses__", "__globals__", "__code__", "__builtins__"},
+    blocked_attributes={
+        "__subclasses__", "__globals__", "__code__", "__builtins__",
+        "__closure__", "cell_contents", "f_globals", "f_back",
+    },
     blocked_calls={
         "os.system", "os.popen", "os.fork", "os.kill",
         "shutil.rmtree",

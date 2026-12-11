@@ -82,7 +82,7 @@ export function Sidebar({
                 ref={fileInputRef}
                 id="dataset-upload-input"
                 type="file"
-                accept=".csv"
+                accept=".csv,.xlsx,.xls,.json,.parquet,.pdf,.docx"
                 onChange={onUploadDataset}
                 hidden
                 aria-hidden="true"
@@ -92,7 +92,7 @@ export function Sidebar({
                 onClick={() => fileInputRef.current?.click()}
                 isLoading={isUploadingDataset}
               >
-                Upload CSV
+                Upload file
               </Button>
             </div>
           </div>

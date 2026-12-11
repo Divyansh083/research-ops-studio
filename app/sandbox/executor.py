@@ -10,12 +10,17 @@ old function is kept as a thin wrapper for backward compatibility.
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
+import re
+import shutil
 import subprocess
+import tempfile
 import time
+import uuid
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from app.sandbox.models import SandboxResult, ValidationResult
 from app.sandbox.policy import STANDARD_POLICY, SecurityPolicy, get_policy
@@ -75,7 +80,7 @@ def execute_code(
     if policy is None:
         resolved_policy = _resolve_default_policy()
     elif isinstance(policy, str):
-        resolved_policy = get_policy(policy)
+        resolved_policy = _apply_settings_overrides(get_policy(policy))
     else:
         resolved_policy = policy
 
@@ -117,8 +122,17 @@ def execute_code(
     # ── Layer 3: Inject safe preamble ───────────────────────────────────
     final_code = inject_safe_preamble(clean_code)
 
-    # Append os._exit(0) to prevent Windows access violations with matplotlib
-    final_code += "\nimport os\nos._exit(0)\n"
+    # Windows: matplotlib can crash during interpreter teardown, so exit hard
+    # there after flushing. Elsewhere exit normally so files the script left
+    # open are flushed and closed.
+    final_code += (
+        "\nimport os as _sandbox_exit_os\n"
+        "if _sandbox_exit_os.name == 'nt':\n"
+        "    import sys as _sandbox_exit_sys\n"
+        "    _sandbox_exit_sys.stdout.flush()\n"
+        "    _sandbox_exit_sys.stderr.flush()\n"
+        "    _sandbox_exit_os._exit(0)\n"
+    )
 
     # ── Layer 4: Process Isolation — execute in sandbox subprocess ──────
     if not sandbox_ready():
@@ -129,105 +143,76 @@ def execute_code(
                 blocked=True,
                 blocked_reason=(
                     f"Sandbox auto-setup failed: {exc}. "
-                    "Run `python -m app.tools.python_repl --setup-sandbox` manually."
+                    "Run `python -m app.sandbox.environment --setup-sandbox` manually."
                 ),
                 validation=validation,
             )
 
     workspace = get_sandbox_workspace()
-
-    # Snapshot files before execution
-    before_files = {
-        p.name: p.stat().st_mtime
-        for p in workspace.glob("*")
-        if p.is_file()
-    }
-
-    # Write script
-    script_path = workspace / "code_exec_latest.py"
+    # Each run gets its own directory: concurrent requests used to overwrite
+    # one shared script and claim each other's output files as artifacts.
+    run_dir = _new_run_dir(workspace)
+    script_path = run_dir / ".sandbox_script.py"
     script_path.write_text(final_code, encoding="utf-8")
 
-    # Build environment
-    env = _build_sandbox_env()
-
-    # Inject user inputs as env vars
+    env = dict(_build_sandbox_env())
+    env.update(_guard_env(workspace, resolved_policy, timeout))
     if inputs:
         for key, value in inputs.items():
-            safe_key = f"SANDBOX_INPUT_{key.upper()}"
+            safe_key = "SANDBOX_INPUT_" + re.sub(r"\W", "_", str(key)).upper()
             env[safe_key] = str(value)
 
-    # Execute
+    # stdout/stderr go to temp files outside the workspace and are read back
+    # capped: capture_output=True held everything in the API's memory, so a
+    # print loop could exhaust it before the timeout fired.
     start_time = time.perf_counter()
-    try:
-        completed = subprocess.run(
-            [str(get_sandbox_python()), str(script_path)],
-            cwd=str(workspace),
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired:
+    with tempfile.TemporaryFile(dir=get_sandbox_root()) as out_file, tempfile.TemporaryFile(
+        dir=get_sandbox_root()
+    ) as err_file:
+        try:
+            completed = subprocess.run(
+                [str(get_sandbox_python()), str(script_path)],
+                cwd=str(run_dir),
+                env=env,
+                stdin=subprocess.DEVNULL,
+                stdout=out_file,
+                stderr=err_file,
+                timeout=timeout,
+            )
+        except subprocess.TimeoutExpired:
+            elapsed_ms = int((time.perf_counter() - start_time) * 1000)
+            if resolved_policy.audit_log:
+                _audit_log("TIMEOUT", clean_code, f"Timed out after {timeout}s")
+            partial = _read_capped(out_file, resolved_policy.max_output_bytes)
+            return SandboxResult(
+                stdout=partial,
+                stderr=f"Execution timed out after {timeout}s",
+                return_code=-1,
+                artifacts=_collect_artifacts(workspace, run_dir, script_path, resolved_policy),
+                execution_time_ms=elapsed_ms,
+                validation=validation,
+            )
+
         elapsed_ms = int((time.perf_counter() - start_time) * 1000)
-        if resolved_policy.audit_log:
-            _audit_log("TIMEOUT", clean_code, f"Timed out after {timeout}s")
-        return SandboxResult(
-            stdout="",
-            stderr=f"Execution timed out after {timeout}s",
-            return_code=-1,
-            execution_time_ms=elapsed_ms,
-            validation=validation,
-        )
 
-    elapsed_ms = int((time.perf_counter() - start_time) * 1000)
+        # ── Layer 5: Output Processing ──────────────────────────────────
+        stdout = _read_capped(out_file, resolved_policy.max_output_bytes)
+        stderr = _read_capped(err_file, resolved_policy.max_output_bytes)
 
-    # ── Layer 5: Output Processing ──────────────────────────────────────
-    stdout = completed.stdout.strip()
-    stderr = completed.stderr.strip()
+    return_code = completed.returncode if completed.returncode is not None else -1
+    if return_code < 0 and not stderr:
+        stderr = f"Sandbox process was killed by signal {-return_code} (resource limit exceeded?)"
 
-    # Truncate output if too large
-    if len(stdout) > resolved_policy.max_output_bytes:
-        stdout = stdout[: resolved_policy.max_output_bytes] + "\n... [output truncated]"
-    if len(stderr) > resolved_policy.max_output_bytes:
-        stderr = stderr[: resolved_policy.max_output_bytes] + "\n... [stderr truncated]"
-
-    # Detect new/modified artifacts
-    after_files = {
-        p.name: p.stat().st_mtime
-        for p in workspace.glob("*")
-        if p.is_file()
-    }
-    artifact_names: list[str] = []
-    for name, mtime in after_files.items():
-        if name == "code_exec_latest.py":
-            continue
-        if name not in before_files or mtime > before_files[name]:
-            artifact_names.append(name)
-    artifact_names.sort()
-
-    # Enforce max files limit
-    if len(artifact_names) > resolved_policy.max_files_created:
-        artifact_names = artifact_names[: resolved_policy.max_files_created]
-        logger.warning(
-            "Sandbox capped artifacts to %d files",
-            resolved_policy.max_files_created,
-        )
-
-    # Enforce max file size
-    for art_name in list(artifact_names):
-        art_path = workspace / art_name
-        if art_path.exists() and art_path.stat().st_size > resolved_policy.max_file_size_bytes:
-            logger.warning("Artifact '%s' exceeds max file size — removed", art_name)
-            artifact_names.remove(art_name)
+    artifact_names = _collect_artifacts(workspace, run_dir, script_path, resolved_policy)
 
     if resolved_policy.audit_log:
-        status = "SUCCESS" if completed.returncode == 0 else "ERROR"
+        status = "SUCCESS" if return_code == 0 else "ERROR"
         _audit_log(status, clean_code, stdout[:200] if stdout else stderr[:200])
 
     return SandboxResult(
         stdout=stdout,
         stderr=stderr,
-        return_code=completed.returncode if completed.returncode is not None else -1,
+        return_code=return_code,
         artifacts=artifact_names,
         execution_time_ms=elapsed_ms,
         validation=validation,
@@ -243,9 +228,113 @@ def _resolve_default_policy() -> SecurityPolicy:
     """Read the policy level from app config, falling back to STANDARD."""
     try:
         from app.core.config import settings
-        return get_policy(settings.code_sandbox_policy)
+        policy = get_policy(settings.code_sandbox_policy)
     except Exception:
-        return STANDARD_POLICY
+        policy = STANDARD_POLICY
+    return _apply_settings_overrides(policy)
+
+
+# settings field -> SecurityPolicy field
+_SETTINGS_OVERRIDES = {
+    "code_sandbox_timeout": "max_execution_time_seconds",
+    "code_sandbox_max_memory_mb": "max_memory_mb",
+    "code_sandbox_max_output_bytes": "max_output_bytes",
+    "code_sandbox_max_files": "max_files_created",
+    "code_sandbox_allow_network": "allow_network",
+    "code_sandbox_audit_log": "audit_log",
+}
+
+
+def _apply_settings_overrides(policy: SecurityPolicy) -> SecurityPolicy:
+    """Apply CODE_SANDBOX_* limits from config on top of a preset policy.
+
+    Only values that are actually set override the preset. The presets are
+    shared module-level objects, so this returns a copy.
+    """
+    try:
+        from app.core.config import settings
+    except Exception:
+        return policy
+    changes = {
+        policy_field: getattr(settings, settings_field)
+        for settings_field, policy_field in _SETTINGS_OVERRIDES.items()
+        if getattr(settings, settings_field, None) is not None
+    }
+    return dataclasses.replace(policy, **changes) if changes else policy
+
+
+def _guard_env(workspace: Path, policy: SecurityPolicy, timeout: int) -> dict[str, str]:
+    """Environment the preamble's resource limits and audit-hook guard read."""
+    deny_roots = [str(Path(__file__).resolve().parents[2])]  # the project root
+    try:
+        deny_roots.append(str(Path.home().resolve()))
+    except RuntimeError:
+        pass
+    return {
+        "SANDBOX_WORKSPACE": str(workspace.resolve()),
+        "SANDBOX_DENY_ROOTS": os.pathsep.join(deny_roots),
+        "SANDBOX_ALLOW_NETWORK": "1" if policy.allow_network else "0",
+        "SANDBOX_MAX_MEMORY_MB": str(policy.max_memory_mb),
+        "SANDBOX_MAX_FILE_BYTES": str(policy.max_file_size_bytes),
+        "SANDBOX_MAX_CPU_SECONDS": str(int(timeout) + 5),
+    }
+
+
+def _new_run_dir(workspace: Path) -> Path:
+    runs = workspace / "runs"
+    runs.mkdir(parents=True, exist_ok=True)
+    _prune_old_runs(runs)
+    run_dir = runs / f"{time.strftime('%Y%m%d-%H%M%S')}-{uuid.uuid4().hex[:8]}"
+    run_dir.mkdir()
+    return run_dir
+
+
+def _prune_old_runs(runs: Path) -> None:
+    try:
+        from app.core.config import settings
+        keep = max(int(settings.code_sandbox_keep_runs), 1)
+    except Exception:
+        keep = 100
+    try:
+        existing = sorted(p for p in runs.iterdir() if p.is_dir())
+    except OSError:
+        return
+    for old in existing[: max(len(existing) - keep + 1, 0)]:
+        shutil.rmtree(old, ignore_errors=True)
+
+
+def _read_capped(handle: IO[bytes], limit: int) -> str:
+    handle.seek(0)
+    data = handle.read(limit + 1)
+    text = data[:limit].decode("utf-8", errors="replace").strip()
+    if len(data) > limit:
+        text += "\n... [output truncated]"
+    return text
+
+
+def _collect_artifacts(
+    workspace: Path,
+    run_dir: Path,
+    script_path: Path,
+    policy: SecurityPolicy,
+) -> list[str]:
+    """Files the run created, as paths relative to the workspace."""
+    found: list[Path] = []
+    for path in sorted(run_dir.rglob("*")):
+        relative_parts = path.relative_to(run_dir).parts
+        if path == script_path or any(part.startswith(".") for part in relative_parts):
+            continue
+        if path.is_symlink() or not path.is_file():
+            continue
+        if path.stat().st_size > policy.max_file_size_bytes:
+            logger.warning("Artifact '%s' exceeds max file size — skipped", path.name)
+            continue
+        found.append(path)
+
+    if len(found) > policy.max_files_created:
+        logger.warning("Sandbox capped artifacts to %d files", policy.max_files_created)
+        found = found[: policy.max_files_created]
+    return [path.relative_to(workspace).as_posix() for path in found]
 
 
 def _audit_log(status: str, code: str, detail: str) -> None:

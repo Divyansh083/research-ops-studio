@@ -14,7 +14,30 @@ from packaging.utils import canonicalize_name
 
 from app.core.config import settings
 
-SANDBOX_PACKAGES = ["pandas", "numpy", "matplotlib"]
+# openpyxl and pyarrow let generated code read the .xlsx and .parquet datasets
+# the upload endpoint accepts. Packages missing from the host env are skipped.
+SANDBOX_PACKAGES = ["pandas", "numpy", "matplotlib", "openpyxl", "pyarrow"]
+
+# Only these variables reach generated code. Copying os.environ leaked every
+# secret of the API process (GROQ_API_KEY, cloud credentials) to the script.
+_PASSTHROUGH_ENV = (
+    "PATH",
+    "LANG",
+    "LANGUAGE",
+    "LC_ALL",
+    "LC_CTYPE",
+    "LC_NUMERIC",
+    "LC_TIME",
+    "TZ",
+    "SYSTEMROOT",
+    "WINDIR",
+    "COMSPEC",
+    "PATHEXT",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+)
+
+_READY_CACHE: set[str] = set()
 
 
 def get_sandbox_root() -> Path:
@@ -47,18 +70,33 @@ def get_sandbox_python() -> Path:
 
 
 def _build_sandbox_env() -> dict[str, str]:
-    env = os.environ.copy()
-    env.pop("PYTHONPATH", None)
-    env.pop("PYTHONHOME", None)
+    env = {key: os.environ[key] for key in _PASSTHROUGH_ENV if key in os.environ}
     env["PYTHONNOUSERSITE"] = "1"
     env["PYTHONDONTWRITEBYTECODE"] = "1"
     env["PYTHONUNBUFFERED"] = "1"
+    env["PYTHONIOENCODING"] = "utf-8"
     env["MPLBACKEND"] = "Agg"
+    # One BLAS/OpenMP thread: keeps the address-space limit meaningful and
+    # stops one script from taking every core of the API host.
+    env["OPENBLAS_NUM_THREADS"] = "1"
+    env["OMP_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+    # Arrow's jemalloc reserves large virtual ranges that trip RLIMIT_AS.
+    env["ARROW_DEFAULT_MEMORY_POOL"] = "system"
+
     sandbox_root = get_sandbox_root()
-    env["MPLCONFIGDIR"] = str(get_sandbox_workspace() / ".mpl_config")
+    workspace = get_sandbox_workspace()
+    env["MPLCONFIGDIR"] = str(workspace / ".mpl_config")
+    tmp_dir = workspace / ".tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    for key in ("TMPDIR", "TEMP", "TMP"):
+        env[key] = str(tmp_dir)
+    # Keep ~ inside the workspace, so expanduser() cannot reach the real home.
+    env["HOME"] = str(workspace)
+    env["USERPROFILE"] = str(workspace)
+
     venv_dir = sandbox_root / ".venv"
     env["VIRTUAL_ENV"] = str(venv_dir)
-
     scripts_dir = "Scripts" if os.name == "nt" else "bin"
     env["PATH"] = str(venv_dir / scripts_dir) + os.pathsep + env.get("PATH", "")
     return env
@@ -149,6 +187,7 @@ def setup_sandbox() -> str:
     venv_dir = sandbox_root / ".venv"
     if not venv_dir.exists():
         venv.create(str(venv_dir), with_pip=False, clear=False)
+    _READY_CACHE.clear()
     _bootstrap_packages_from_host_python()
     get_sandbox_workspace()  # ensure workspace directory exists
     if sandbox_ready():
@@ -157,19 +196,28 @@ def setup_sandbox() -> str:
 
 
 def sandbox_ready() -> bool:
+    """True when the sandbox interpreter can import the data-science stack.
+
+    The import check spawns Python (~1 s), so a success is cached per
+    interpreter path; setup_sandbox() clears the cache.
+    """
     python_path = get_sandbox_python()
     if not python_path.exists():
         return False
+    cache_key = str(python_path)
+    if cache_key in _READY_CACHE:
+        return True
     try:
         _run_command(
             [str(python_path), "-c", "import pandas, numpy, matplotlib; print('ok')"],
             cwd=get_sandbox_root(),
-            timeout=30,
+            timeout=60,
             env=_build_sandbox_env(),
         )
-        return True
     except Exception:
         return False
+    _READY_CACHE.add(cache_key)
+    return True
 
 
 def sandbox_packages_ready() -> bool:
@@ -192,6 +240,7 @@ def install_packages(packages: list[str]) -> str:
             timeout=600,
             env=_build_sandbox_env(),
         )
+        _READY_CACHE.clear()
         return f"Successfully installed: {', '.join(packages)}"
     except Exception as exc:
         raise RuntimeError(f"Failed to install packages {packages}: {exc}") from exc

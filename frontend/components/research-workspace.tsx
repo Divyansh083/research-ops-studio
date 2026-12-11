@@ -29,11 +29,25 @@ async function parseJson<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   if (!response.ok) {
-    const text = await response.text();
-    throw new Error(text || `Request failed with status ${response.status}`);
+    throw new Error(await readErrorMessage(response));
   }
 
   return (await response.json()) as T;
+}
+
+// FastAPI errors arrive as {"detail": "..."} or a list of validation issues.
+async function readErrorMessage(response: Response): Promise<string> {
+  const text = await response.text();
+  try {
+    const body = JSON.parse(text) as { detail?: unknown };
+    if (typeof body.detail === "string") return body.detail;
+    if (Array.isArray(body.detail)) {
+      return body.detail.map((d: { msg?: string }) => d.msg ?? JSON.stringify(d)).join("; ");
+    }
+  } catch {
+    // not JSON: fall through to the raw text
+  }
+  return text || `Request failed with status ${response.status}`;
 }
 
 export function ResearchWorkspace() {
@@ -158,8 +172,6 @@ export function ResearchWorkspace() {
       });
 
       setDatasets(payload.datasets);
-      setSelectedDatasetPath(payload.selected_dataset_path ?? null);
-      setLastGeneratedDataset(payload.dataset);
       setConfig((current) =>
         current
           ? {
@@ -169,12 +181,15 @@ export function ResearchWorkspace() {
             }
           : current,
       );
+      if (!payload.dataset?.path) {
+        // Nothing was created: say so and keep the current selection.
+        throw new Error(payload.dataset?.note || "Dataset generation failed.");
+      }
+      setSelectedDatasetPath(payload.selected_dataset_path ?? null);
+      setLastGeneratedDataset(payload.dataset);
       setNotice({
         tone: "success",
-        message:
-          payload.dataset?.path != null
-            ? `Dataset ready: ${payload.dataset.path.split(/[\\/]/).pop()}`
-            : "Dataset request completed.",
+        message: `Dataset ready: ${payload.dataset.path.split(/[\\/]/).pop()}`,
       });
     } catch (error) {
       setNotice({
@@ -201,8 +216,10 @@ export function ResearchWorkspace() {
     try {
       const payload = await parseJson<{
         dataset: DatasetRecord;
-        selected_dataset_path: string;
+        selected_dataset_path: string | null;
         datasets: DatasetRecord[];
+        rag_chunks?: number;
+        rag_error?: string;
       }>("/api/datasets/upload", {
         method: "POST",
         body: JSON.stringify({
@@ -212,7 +229,11 @@ export function ResearchWorkspace() {
       });
 
       setDatasets(payload.datasets);
-      setSelectedDatasetPath(payload.selected_dataset_path);
+      // Documents (PDF/Word) go to document search; only tabular uploads
+      // become the selected dataset.
+      if (payload.selected_dataset_path) {
+        setSelectedDatasetPath(payload.selected_dataset_path);
+      }
       setConfig((current) =>
         current
           ? {
@@ -222,10 +243,19 @@ export function ResearchWorkspace() {
             }
           : current,
       );
-      setNotice({
-        tone: "success",
-        message: `Uploaded dataset: ${payload.dataset.name}`,
-      });
+      if (payload.rag_error) {
+        setNotice({ tone: "error", message: `Uploaded ${payload.dataset.name}. ${payload.rag_error}` });
+      } else if (payload.rag_chunks !== undefined) {
+        setNotice({
+          tone: "success",
+          message: `Uploaded document: ${payload.dataset.name}. Indexed ${payload.rag_chunks} chunk(s) for document search.`,
+        });
+      } else {
+        setNotice({
+          tone: "success",
+          message: `Uploaded dataset: ${payload.dataset.name}`,
+        });
+      }
     } catch (error) {
       setNotice({
         tone: "error",
@@ -271,8 +301,7 @@ export function ResearchWorkspace() {
       });
 
       if (!response.ok || !response.body) {
-        const text = await response.text();
-        throw new Error(text || `Request failed with status ${response.status}`);
+        throw new Error(await readErrorMessage(response));
       }
 
       const reader = response.body.getReader();
@@ -426,7 +455,17 @@ export function ResearchWorkspace() {
             A cleaner research surface for planning, dataset generation, retrieval, and Python execution on your machine.
           </p>
           <div className="chip-row">
-            <span className="chip">{config?.llm_model ?? "Model loading"}</span>
+            <span
+              className="chip"
+              title={
+                config?.llm_fallback_models?.length
+                  ? `When its tokens run out: ${config.llm_fallback_models.join(", then ")}`
+                  : undefined
+              }
+            >
+              {config?.llm_model ?? "Model loading"}
+              {config?.llm_fallback_models?.length ? ` + ${config.llm_fallback_models.length} backup` : ""}
+            </span>
             <span className="chip">{config?.embedding_model ?? "Embeddings loading"}</span>
             <span className="chip">{selectedDataset?.name ?? "Auto-detect dataset"}</span>
             <span className="chip">{statusText}</span>

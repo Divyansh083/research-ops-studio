@@ -17,6 +17,7 @@ async def get_config() -> dict[str, Any]:
         datasets = list_datasets()
         return {
             "llm_model": settings.llm_model,
+            "llm_fallback_models": settings.llm_models[1:],
             "embedding_model": settings.embedding_model,
             "sandbox_ready": sandbox_ready(),
             "dataset_count": len(datasets),
